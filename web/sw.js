@@ -1,5 +1,5 @@
 // Blood Prop Studio Service Worker — 100% offline-first (caches Blood WASM + UI)
-const CACHE_NAME = 'blood-prop-studio-v1';
+const CACHE_NAME = 'blood-prop-studio-v2';
 
 const PRECACHE_URLS = [
   './',
