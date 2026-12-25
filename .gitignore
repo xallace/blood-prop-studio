@@ -1,0 +1,7 @@
+.blood/
+*.o
+*.so
+*.dylib
+*.exe
+.DS_Store
+Thumbs.db

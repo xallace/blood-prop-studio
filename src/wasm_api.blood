@@ -1,0 +1,71 @@
+/// Freestanding WebAssembly C-ABI exports for Blood Prop Studio (zero host imports).
+/// Protocol: JS writes UTF-8 JSON into `input: [u8]`, allocates `out: [u8]` via `blood_alloc`,
+/// and reads the returned byte count (0 = decode error, > out.len() = required buffer size).
+namespace prop_studio
+
+priv fn write_bytes(src: [u8], mut out: [u8]) -> u32 {
+    let n = src.len()
+    if n > out.len() {
+        return n.to_u32()
+    }
+    for i in 0..n {
+        out[i] = src[i]
+    }
+    n.to_u32()
+}
+
+/// Analyze a PropParams JSON payload and write AnalysisReport JSON to `out`.
+@export("b_prop_analyze")
+pub fn b_prop_analyze(input: [u8], mut out: [u8]) -> u32 {
+    let parsed: Option<PropParams> = try {
+        .Some(std.json.decode_bytes<PropParams>(input)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(params) = parsed else { return 0u32 }
+    let report = analyze(params)
+    let json = std.json.encode(report)
+    let raw = std.bytes.of_str(json)
+    write_bytes(raw.view_of(), mut out)
+}
+
+/// Run the Blood multi-objective goal optimizer on OptimizeRequest JSON, write OptimizeReport JSON to `out`.
+@export("b_prop_optimize")
+pub fn b_prop_optimize(input: [u8], mut out: [u8]) -> u32 {
+    let parsed: Option<OptimizeRequest> = try {
+        .Some(std.json.decode_bytes<OptimizeRequest>(input)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(req) = parsed else { return 0u32 }
+    let report = optimize(req)
+    let json = std.json.encode(report)
+    let raw = std.bytes.of_str(json)
+    write_bytes(raw.view_of(), mut out)
+}
+
+/// Generate a watertight Binary STL (mm) from PropParams JSON and write raw STL bytes to `out`.
+@export("b_prop_stl")
+pub fn b_prop_stl(input: [u8], mut out: [u8]) -> u32 {
+    let parsed: Option<PropParams> = try {
+        .Some(std.json.decode_bytes<PropParams>(input)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(params) = parsed else { return 0u32 }
+    let stl = generate_stl(params)
+    write_bytes(stl.view_of(), mut out)
+}
+
+/// Keep-alive root for `blood build prop_studio.b_prop_root --target wasm32 --emit cdylib`.
+@export("b_prop_root")
+pub fn b_prop_root(flag: u32) -> u32 {
+    if flag == 0x5052_4F50u32 {
+        let one: [u8; 1] = [0u8]
+        let buf: [u8; 1] = [0u8]
+        let _ = b_prop_analyze(one, mut buf)
+        let _ = b_prop_optimize(one, mut buf)
+        let _ = b_prop_stl(one, mut buf)
+    }
+    0x5052_4F50u32
+}

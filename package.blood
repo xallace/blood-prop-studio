@@ -1,0 +1,9 @@
+/// Blood Prop Studio — Parametric Quadcopter Propeller BEMT, Aeroacoustics,
+/// Multi-Objective Goal Optimizer, and Binary STL Generator (native CLI + wasm32).
+Package {
+    name: "blood-prop-studio"
+    src: "src"
+    entry: "prop_studio.main"
+    test_caps: []
+    ffi: Ffi { symbols: ["b_prop_*"] }
+}

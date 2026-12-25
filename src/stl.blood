@@ -1,0 +1,234 @@
+/// Watertight 3D Binary STL propeller mesh generator written in pure Blood.
+/// Generates NACA 4-digit cambered twisted/swept/raked blades + cylindrical hub with shaft bore.
+/// Units: millimeters (ready for Bambu Studio, PrusaSlicer, JLC3DP SLS/MJF).
+namespace prop_studio
+
+@derive(Copy)
+priv struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+priv fn v3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn v3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+priv fn v3_norm(v: Vec3) -> Vec3 {
+    let m = std.f64.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    if m < 1e-12 {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    } else {
+        Vec3 { x: v.x / m, y: v.y / m, z: v.z / m }
+    }
+}
+
+priv fn push_f32_le(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u32_le(std.f32.to_bits(v.to_f32()))
+}
+
+priv fn push_tri(mut out: std.bytes.Bytes, a: Vec3, b: Vec3, c: Vec3, flip: bool) {
+    let p2 = if flip { c } else { b }
+    let p3 = if flip { b } else { c }
+    let n = v3_norm(v3_cross(v3_sub(p2, a), v3_sub(p3, a)))
+    push_f32_le(mut out, n.x)
+    push_f32_le(mut out, n.y)
+    push_f32_le(mut out, n.z)
+    push_f32_le(mut out, a.x)
+    push_f32_le(mut out, a.y)
+    push_f32_le(mut out, a.z)
+    push_f32_le(mut out, p2.x)
+    push_f32_le(mut out, p2.y)
+    push_f32_le(mut out, p2.z)
+    push_f32_le(mut out, p3.x)
+    push_f32_le(mut out, p3.y)
+    push_f32_le(mut out, p3.z)
+    out.push_u16_le(0u16)
+}
+
+/// Evaluate closed NACA 4-digit section loop point (u_chord in [0,1] from LE->TE, upper or lower).
+/// Returns (s_norm in [-0.30, +0.70], z_norm) relative to pitch axis at 30% chord.
+priv fn naca_point(xc: f64, upper: bool, camber_pct: f64, thick_pct: f64) -> (f64, f64) {
+    let x = std.f64.clamp(xc, 0.0, 1.0)
+    let m = camber_pct / 100.0
+    let p_loc: f64 = 0.40
+    let t = thick_pct / 100.0
+
+    // Standard closed-trailing-edge NACA thickness polynomial (-0.1036 closes TE cleanly!)
+    let yt = 5.0 * t * (0.2969 * std.f64.sqrt(x) - 0.1260 * x - 0.3516 * x * x + 0.2843 * x * x * x - 0.1036 * x * x * x * x)
+    // Add tiny minimum TE thickness (0.008 * c) so 3D-printed trailing edges stay printable
+    let yt_print = yt + 0.006 * x
+
+    let yc = if x < p_loc {
+        (m / (p_loc * p_loc)) * (2.0 * p_loc * x - x * x)
+    } else {
+        (m / ((1.0 - p_loc) * (1.0 - p_loc))) * ((1.0 - 2.0 * p_loc) + 2.0 * p_loc * x - x * x)
+    }
+    let z = if upper { yc + yt_print } else { yc - yt_print }
+    (x - 0.30, z)
+}
+
+/// Transform a blade airfoil point at radial station xi into 3D propeller coordinates (mm).
+/// CCW (cw=false): rotates +theta around +Z; LE leads into +Y and is pitched higher (+Z) for +Z thrust.
+/// CW  (cw=true): mirrors local Y so LE leads into -Y and is pitched higher (+Z) for +Z thrust.
+priv fn blade_point_3d(p: PropParams, xi: f64, s_norm: f64, z_norm: f64, blade_angle_rad: f64) -> Vec3 {
+    let r_tip_mm = p.diameter_in * 25.4 * 0.5
+    let r_mm = xi * r_tip_mm
+    let c_mm = blade_chord_m(p, xi) * 1000.0
+    let beta = blade_pitch_rad(p, xi)
+    let sweep_mm = blade_sweep_m(p, xi) * 1000.0
+    let rake_mm = blade_rake_m(p, xi) * 1000.0
+
+    let s = s_norm * c_mm
+    let zf = z_norm * c_mm
+    let cos_b = std.f64.cos(beta)
+    let sin_b = std.f64.sin(beta)
+
+    let dir = if p.cw { -1.0 } else { 1.0 }
+    // CCW: LE (s < 0) sits at +Y and +Z; backward sweep shifts toward -Y
+    let y_loc = dir * (-s * cos_b - zf * sin_b - sweep_mm)
+    let z_loc = -s * sin_b + zf * cos_b + rake_mm
+
+    let (sin_a, cos_a) = std.f64.sin_cos(blade_angle_rad)
+    Vec3 {
+        x: r_mm * cos_a - y_loc * sin_a,
+        y: r_mm * sin_a + y_loc * cos_a,
+        z: z_loc,
+    }
+}
+
+/// Generate a complete watertight Binary STL file (in millimeters) for the propeller.
+pub fn generate_stl(p_raw: PropParams) -> Vec<u8> {
+    let p = clamp_params(p_raw)
+    let n_rad: u64 = 14
+    let n_prof: u64 = 16 // closed ring of 16 airfoil perimeter vertices (8 upper + 8 lower)
+    let n_hub: u64 = 36
+
+    // Compute exact triangle count up front for the 84-byte binary STL header:
+    // Hub (outer + inner bore + top/bottom annuli): 4 * 2 * n_hub = 8 * n_hub
+    // Per blade: (n_rad - 1) * n_prof * 2 side tris + 2 * n_prof cap fan tris
+    let tris_hub: u64 = 8 * n_hub
+    let tris_per_blade: u64 = (n_rad - 1) * n_prof * 2 + 2 * n_prof
+    let total_tris: u64 = tris_hub + p.blades * tris_per_blade
+
+    let out = std.bytes.Bytes.with_capacity(84 + total_tris * 50)
+
+    // 80-byte ASCII header
+    let hdr = "Blood Prop Studio v0.0.23 Binary STL (mm) - Parametric Quadcopter Propeller     "
+    for i in 0..80u64 {
+        if i < hdr.len() {
+            out.push_byte(hdr.byte(i))
+        } else {
+            out.push_byte(32u8)
+        }
+    }
+    out.push_u32_le(total_tris.to_u32())
+
+    // --- 1. Cylindrical Hub with M5 (bore_mm) shaft hole ---
+    let r_tip_mm = p.diameter_in * 25.4 * 0.5
+    let r_hub_mm = std.f64.max(r_tip_mm * p.hub_ratio, p.bore_mm * 0.5 + 2.2)
+    let r_bore_mm = std.f64.min(p.bore_mm * 0.5, r_hub_mm - 1.5)
+    let root_c_mm = blade_chord_m(p, p.hub_ratio) * 1000.0
+    let hub_half_h = std.f64.clamp(root_c_mm * 0.34, 3.2, 8.5)
+
+    for i in 0..n_hub {
+        let a0 = (i.to_f64() / n_hub.to_f64()) * std.f64.TAU
+        let a1 = (((i + 1) % n_hub).to_f64() / n_hub.to_f64()) * std.f64.TAU
+        let (s0, c0) = std.f64.sin_cos(a0)
+        let (s1, c1) = std.f64.sin_cos(a1)
+
+        let ob0 = Vec3 { x: r_hub_mm * c0, y: r_hub_mm * s0, z: -hub_half_h }
+        let ob1 = Vec3 { x: r_hub_mm * c1, y: r_hub_mm * s1, z: -hub_half_h }
+        let ot0 = Vec3 { x: r_hub_mm * c0, y: r_hub_mm * s0, z: hub_half_h }
+        let ot1 = Vec3 { x: r_hub_mm * c1, y: r_hub_mm * s1, z: hub_half_h }
+
+        let ib0 = Vec3 { x: r_bore_mm * c0, y: r_bore_mm * s0, z: -hub_half_h }
+        let ib1 = Vec3 { x: r_bore_mm * c1, y: r_bore_mm * s1, z: -hub_half_h }
+        let it0 = Vec3 { x: r_bore_mm * c0, y: r_bore_mm * s0, z: hub_half_h }
+        let it1 = Vec3 { x: r_bore_mm * c1, y: r_bore_mm * s1, z: hub_half_h }
+
+        // Outer cylinder wall (outward +radial)
+        push_tri(mut out, ob0, ob1, ot1, false)
+        push_tri(mut out, ob0, ot1, ot0, false)
+        // Inner bore wall (inward -radial)
+        push_tri(mut out, ib0, it1, ib1, false)
+        push_tri(mut out, ib0, it0, it1, false)
+        // Top annulus (+Z)
+        push_tri(mut out, it0, ot0, ot1, false)
+        push_tri(mut out, it0, ot1, it1, false)
+        // Bottom annulus (-Z)
+        push_tri(mut out, ib0, ob1, ob0, false)
+        push_tri(mut out, ib0, ib1, ob1, false)
+    }
+
+    // Precompute normalized cosine-spaced chord parameter around closed airfoil ring (16 pts)
+    // Index 0 = TE upper (1.0), 1..7 = upper toward LE, 8 = LE (0.0), 9..15 = lower back toward TE
+    let ring_s: Vec<f64> = Vec.with_capacity(n_prof)
+    let ring_upper: Vec<bool> = Vec.with_capacity(n_prof)
+    for k in 0..n_prof {
+        let theta = (k.to_f64() / n_prof.to_f64()) * std.f64.TAU
+        let xc = 0.5 * (1.0 + std.f64.cos(theta))
+        ring_s.push(xc)
+        ring_upper.push(k < (n_prof / 2))
+    }
+
+    // --- 2. Loft each blade from slightly inside hub (0.85 * r_hub) to tip (1.0) ---
+    let xi_start = std.f64.max(p.hub_ratio * 0.86, 0.08)
+    let flip_winding = p.cw
+
+    for b in 0..p.blades {
+        let angle = (b.to_f64() / p.blades.to_f64()) * std.f64.TAU
+        // Build grid of (n_rad * n_prof) vertices
+        let verts: Vec<Vec3> = Vec.with_capacity(n_rad * n_prof)
+        for s_idx in 0..n_rad {
+            let frac = s_idx.to_f64() / (n_rad - 1).to_f64()
+            // Cosine cluster near tip for smooth tip shape
+            let xi = xi_start + (1.0 - xi_start) * std.f64.sin(frac * std.f64.HALF_PI)
+            let thick = blade_thickness_pct(p, xi)
+            for k in 0..n_prof {
+                let (sn, zn) = naca_point(ring_s[k], ring_upper[k], p.camber_pct, thick)
+                verts.push(blade_point_3d(p, xi, sn, zn, angle))
+            }
+        }
+
+        // Side loft quads between consecutive radial stations
+        for s_idx in 0..(n_rad - 1) {
+            let row0 = s_idx * n_prof
+            let row1 = (s_idx + 1) * n_prof
+            for k in 0..n_prof {
+                let k1 = (k + 1) % n_prof
+                let v00 = verts[row0 + k]
+                let v01 = verts[row0 + k1]
+                let v10 = verts[row1 + k]
+                let v11 = verts[row1 + k1]
+                push_tri(mut out, v00, v10, v11, flip_winding)
+                push_tri(mut out, v00, v11, v01, flip_winding)
+            }
+        }
+
+        // Root cap (closed inside hub)
+        let root_c = blade_point_3d(p, xi_start, 0.15, 0.0, angle)
+        for k in 0..n_prof {
+            let k1 = (k + 1) % n_prof
+            push_tri(mut out, root_c, verts[k], verts[k1], flip_winding)
+        }
+
+        // Tip cap (closed at xi = 1.0)
+        let tip_row = (n_rad - 1) * n_prof
+        let tip_c = blade_point_3d(p, 1.0, 0.15, 0.0, angle)
+        for k in 0..n_prof {
+            let k1 = (k + 1) % n_prof
+            push_tri(mut out, tip_c, verts[tip_row + k1], verts[tip_row + k], flip_winding)
+        }
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,360 @@
+/// Deterministic multi-objective goal optimizer for quadcopter propellers.
+/// Tunes geometry (diameter, blades, pitch, chord, root/tip taper, washout, sweep, rake,
+/// camber, thickness, and optionally RPM) to match user goals: Quiet, Lift, Speed, Endurance.
+namespace prop_studio
+
+@derive(Copy)
+priv struct OptContext {
+    pub ref_thrust_g: f64
+    pub ref_eff: f64
+    pub ref_spl: f64
+    pub ref_speed: f64
+    pub w_q: f64
+    pub w_l: f64
+    pub w_s: f64
+    pub w_e: f64
+}
+
+priv fn make_context(base: PropParams, goal: GoalSpec) -> OptContext {
+    let ev0 = evaluate_fast(base)
+    let tg0 = std.f64.max(ev0.thrust_n * (1000.0 / 9.80665), 100.0)
+    let eff0 = std.f64.max(tg0 / std.f64.max(ev0.power_w, 0.5), 1.0)
+    let spd0 = std.f64.max((base.pitch_in * 0.0254) * (base.rpm / 60.0) * 3.6, 30.0)
+    let w_sum = std.f64.max(goal.w_quiet + goal.w_lift + goal.w_speed + goal.w_efficiency, 0.001)
+    OptContext {
+        ref_thrust_g: tg0,
+        ref_eff: eff0,
+        ref_spl: ev0.spl_total_dba,
+        ref_speed: spd0,
+        w_q: goal.w_quiet / w_sum,
+        w_l: goal.w_lift / w_sum,
+        w_s: goal.w_speed / w_sum,
+        w_e: goal.w_efficiency / w_sum,
+    }
+}
+
+/// Composite objective score (higher is better; normalized around ~100 for baseline).
+priv fn score_candidate(p_in: PropParams, goal: GoalSpec, ctx: OptContext) -> f64 {
+    let p = clamp_params(p_in)
+    let ev = evaluate_fast(p)
+    let thrust_g = ev.thrust_n * (1000.0 / 9.80665)
+    let eff = thrust_g / std.f64.max(ev.power_w, 0.1)
+
+    // Only run secondary 24 m/s forward cruise BEMT probe when Top Speed weight is active
+    let fast_thrust_g = if ctx.w_s > 0.02 {
+        let speed_probe = PropParams {
+            diameter_in: p.diameter_in, blades: p.blades, pitch_in: p.pitch_in,
+            hub_ratio: p.hub_ratio, chord_scale: p.chord_scale,
+            root_chord_ratio: p.root_chord_ratio, tip_chord_ratio: p.tip_chord_ratio,
+            washout_deg: p.washout_deg, sweep_deg: p.sweep_deg, rake_deg: p.rake_deg,
+            camber_pct: p.camber_pct, thickness_pct: p.thickness_pct,
+            rpm: p.rpm, airspeed_ms: 24.0, altitude_m: p.altitude_m,
+            material_id: p.material_id, cw: p.cw, bore_mm: p.bore_mm,
+        }
+        let ev_fast = evaluate_fast(speed_probe)
+        std.f64.max(ev_fast.thrust_n * (1000.0 / 9.80665), 0.0)
+    } else {
+        0.45 * ctx.ref_thrust_g
+    }
+    let pitch_kmh = (p.pitch_in * 0.0254) * (p.rpm / 60.0) * 3.6
+
+    // Sub-scores (roughly centered at 100, smooth & bounded)
+    // Quiet: each -1 dBA gain adds +6.5 points
+    let s_quiet = 100.0 + (ctx.ref_spl - ev.spl_total_dba) * 6.5
+    // Lift: relative thrust gain (diminishing log above 2.5x so it doesn't stall blindly)
+    let s_lift = 100.0 * std.f64.pow(std.f64.max(thrust_g / ctx.ref_thrust_g, 0.05), 0.85)
+    // Speed: combines pitch speed + real thrust retained at 24 m/s + low drag
+    let s_speed = 55.0 * (pitch_kmh / ctx.ref_speed)
+        + 45.0 * std.f64.sqrt(std.f64.max(fast_thrust_g / (0.45 * ctx.ref_thrust_g), 0.0))
+        - 8.0 * std.f64.max(ev.tip_mach - 0.72, 0.0) * 10.0
+    // Endurance / Efficiency: hover g/W + Figure of Merit bonus
+    let disk_area = std.f64.PI * (p.diameter_in * 0.0127) * (p.diameter_in * 0.0127)
+    let fm = if ev.thrust_n > 0.01 {
+        std.f64.clamp(std.f64.pow(ev.thrust_n, 1.5) / (ev.power_w * std.f64.sqrt(2.0 * ev.air_density * disk_area)), 0.0, 0.92)
+    } else {
+        0.0
+    }
+    let s_eff = 75.0 * (eff / ctx.ref_eff) + 45.0 * fm
+
+    let raw = ctx.w_q * s_quiet + ctx.w_l * s_lift + ctx.w_s * s_speed + ctx.w_e * s_eff
+
+    // Smooth constraint barriers
+    let penalty: f64 = 0.0
+    if thrust_g < goal.min_thrust_g {
+        let def = (goal.min_thrust_g - thrust_g) / std.f64.max(goal.min_thrust_g, 50.0)
+        penalty += 220.0 * def + 450.0 * def * def
+    }
+    if ev.tip_mach > goal.max_tip_mach {
+        let dm = ev.tip_mach - goal.max_tip_mach
+        penalty += 350.0 * dm + 900.0 * dm * dm
+    }
+    if ev.safety_factor < goal.min_safety_factor {
+        let ds = (goal.min_safety_factor - ev.safety_factor) / std.f64.max(goal.min_safety_factor, 0.5)
+        penalty += 180.0 * ds + 420.0 * ds * ds
+    }
+    // Discourage deep blade stall (>25% of span stalled)
+    if ev.stall_fraction > 0.25 {
+        let st = ev.stall_fraction - 0.25
+        penalty += 90.0 * st * st
+    }
+    // Gentle regularization on extreme thickness/sweep/chord to keep manufacturable geometry
+    if p.thickness_pct < 6.5 {
+        let dt = 6.5 - p.thickness_pct
+        penalty += 6.0 * dt * dt
+    }
+    raw - penalty
+}
+
+priv fn with_dim(p: PropParams, dim_idx: u64, val: f64, goal: GoalSpec) -> PropParams {
+    let q = p
+    if dim_idx == 0 {
+        q.diameter_in = std.f64.clamp(val, goal.min_diameter_in, goal.max_diameter_in)
+    } else if dim_idx == 1 {
+        q.pitch_in = std.f64.clamp(val, 1.5, 9.0)
+    } else if dim_idx == 2 {
+        q.chord_scale = std.f64.clamp(val, 0.60, 1.55)
+    } else if dim_idx == 3 {
+        q.tip_chord_ratio = std.f64.clamp(val, 0.28, 1.00)
+    } else if dim_idx == 4 {
+        q.root_chord_ratio = std.f64.clamp(val, 0.55, 1.30)
+    } else if dim_idx == 5 {
+        q.washout_deg = std.f64.clamp(val, -4.0, 10.0)
+    } else if dim_idx == 6 {
+        q.sweep_deg = std.f64.clamp(val, -8.0, 28.0)
+    } else if dim_idx == 7 {
+        q.rake_deg = std.f64.clamp(val, -4.0, 10.0)
+    } else if dim_idx == 8 {
+        q.camber_pct = std.f64.clamp(val, 1.2, 6.0)
+    } else if dim_idx == 9 {
+        q.thickness_pct = std.f64.clamp(val, 6.5, 14.0)
+    } else if dim_idx == 10 {
+        q.rpm = std.f64.clamp(val, 4000.0, 38000.0)
+    }
+    clamp_params(q)
+}
+
+priv fn get_dim(p: PropParams, dim_idx: u64) -> f64 {
+    if dim_idx == 0 { p.diameter_in }
+    else if dim_idx == 1 { p.pitch_in }
+    else if dim_idx == 2 { p.chord_scale }
+    else if dim_idx == 3 { p.tip_chord_ratio }
+    else if dim_idx == 4 { p.root_chord_ratio }
+    else if dim_idx == 5 { p.washout_deg }
+    else if dim_idx == 6 { p.sweep_deg }
+    else if dim_idx == 7 { p.rake_deg }
+    else if dim_idx == 8 { p.camber_pct }
+    else if dim_idx == 9 { p.thickness_pct }
+    else { p.rpm }
+}
+
+priv fn dim_step_base(dim_idx: u64) -> f64 {
+    if dim_idx == 0 { 0.45 }
+    else if dim_idx == 1 { 0.60 }
+    else if dim_idx == 2 { 0.16 }
+    else if dim_idx == 3 { 0.14 }
+    else if dim_idx == 4 { 0.14 }
+    else if dim_idx == 5 { 2.0 }
+    else if dim_idx == 6 { 5.0 }
+    else if dim_idx == 7 { 2.5 }
+    else if dim_idx == 8 { 0.8 }
+    else if dim_idx == 9 { 1.2 }
+    else { 1800.0 }
+}
+
+priv fn dim_active(dim_idx: u64, goal: GoalSpec) -> bool {
+    if dim_idx == 0 && goal.lock_diameter { return false }
+    if dim_idx == 10 && goal.lock_rpm { return false }
+    true
+}
+
+/// Multi-scale Hooke-Jeeves coordinate pattern search with extrapolation move.
+priv fn refine_candidate(start: PropParams, goal: GoalSpec, ctx: OptContext, mut evals: u64) -> (PropParams, f64) {
+    let best = clamp_params(start)
+    let best_score = score_candidate(best, goal, ctx)
+    evals += 1
+
+    let scale: f64 = 1.0
+    for _round in 0..5u64 {
+        let improved = false
+        let prev = best
+        for d in 0..11u64 {
+            if !dim_active(d, goal) { continue }
+            let cur_val = get_dim(best, d)
+            let step = dim_step_base(d) * scale
+
+            let cand_plus = with_dim(best, d, cur_val + step, goal)
+            let sc_plus = score_candidate(cand_plus, goal, ctx)
+            evals += 1
+            if sc_plus > best_score + 1e-4 {
+                best = cand_plus
+                best_score = sc_plus
+                improved = true
+                continue
+            }
+
+            let cand_minus = with_dim(best, d, cur_val - step, goal)
+            let sc_minus = score_candidate(cand_minus, goal, ctx)
+            evals += 1
+            if sc_minus > best_score + 1e-4 {
+                best = cand_minus
+                best_score = sc_minus
+                improved = true
+            }
+        }
+        // Pattern extrapolation move (Hooke-Jeeves momentum step)
+        if improved {
+            let extrap = best
+            for d in 0..11u64 {
+                if !dim_active(d, goal) { continue }
+                let delta = get_dim(best, d) - get_dim(prev, d)
+                if std.f64.abs(delta) > 1e-9 {
+                    extrap = with_dim(extrap, d, get_dim(best, d) + 0.8 * delta, goal)
+                }
+            }
+            let sc_ex = score_candidate(extrap, goal, ctx)
+            evals += 1
+            if sc_ex > best_score + 1e-4 {
+                best = extrap
+                best_score = sc_ex
+            }
+        }
+        scale *= 0.50
+    }
+    (best, best_score)
+}
+
+priv fn build_summary(before_p: PropParams, after_p: PropParams, before: AnalysisReport, after: AnalysisReport, goal: GoalSpec) -> str {
+    let s: str = ""
+    let d_spl = after.spl_total_dba - before.spl_total_dba
+    let d_thrust = after.thrust_g - before.thrust_g
+    let d_eff = after.efficiency_g_per_w - before.efficiency_g_per_w
+    let d_spd = after.est_max_speed_kmh - before.est_max_speed_kmh
+
+    if goal.w_quiet >= goal.w_lift && goal.w_quiet >= goal.w_speed && goal.w_quiet >= goal.w_efficiency {
+        s.push("Quiet-focused tune: ")
+    } else if goal.w_lift >= goal.w_speed && goal.w_lift >= goal.w_efficiency {
+        s.push("High-lift tune: ")
+    } else if goal.w_speed >= goal.w_efficiency {
+        s.push("High-speed tune: ")
+    } else {
+        s.push("Endurance tune: ")
+    }
+
+    if after_p.blades != before_p.blades {
+        s.push("blades ${before_p.blades}->${after_p.blades}, ")
+    }
+    if std.f64.abs(after_p.pitch_in - before_p.pitch_in) >= 0.15 {
+        let p0 = (before_p.pitch_in * 10.0).round().to_i64()
+        let p1 = (after_p.pitch_in * 10.0).round().to_i64()
+        s.push("pitch ${p0 / 10}.${p0 % 10}\"->${p1 / 10}.${p1 % 10}\", ")
+    }
+    if std.f64.abs(after_p.sweep_deg - before_p.sweep_deg) >= 2.0 {
+        let sw = after_p.sweep_deg.round().to_i64()
+        s.push("sweep ${sw} deg, ")
+    }
+    if std.f64.abs(after_p.washout_deg - before_p.washout_deg) >= 1.0 {
+        let wo = after_p.washout_deg.round().to_i64()
+        s.push("washout ${wo} deg, ")
+    }
+    let dt_i = d_thrust.round().to_i64()
+    let ds_i = (d_spl * 10.0).round().to_i64()
+    let de_i = (d_eff * 10.0).round().to_i64()
+    let dv_i = d_spd.round().to_i64()
+    let dt_sign = if dt_i >= 0 { "+" } else { "" }
+    let dv_sign = if dv_i >= 0 { "+" } else { "" }
+    let ds_abs = if ds_i < 0 { -ds_i } else { ds_i }
+    let ds_sign = if ds_i < 0 { "-" } else { "+" }
+    let de_abs = if de_i < 0 { -de_i } else { de_i }
+    let de_sign = if de_i < 0 { "-" } else { "+" }
+    s.push("result: ${dt_sign}${dt_i} g thrust, ${ds_sign}${ds_abs / 10}.${ds_abs % 10} dBA, ${de_sign}${de_abs / 10}.${de_abs % 10} g/W, ${dv_sign}${dv_i} km/h.")
+    s
+}
+
+/// Optimize propeller geometry & operating point for the requested multi-objective goals.
+pub fn optimize(req: OptimizeRequest) -> OptimizeReport {
+    let base = clamp_params(req.params)
+    let goal = GoalSpec {
+        w_quiet: std.f64.clamp(req.goal.w_quiet, 0.0, 1.0),
+        w_lift: std.f64.clamp(req.goal.w_lift, 0.0, 1.0),
+        w_speed: std.f64.clamp(req.goal.w_speed, 0.0, 1.0),
+        w_efficiency: std.f64.clamp(req.goal.w_efficiency, 0.0, 1.0),
+        lock_diameter: req.goal.lock_diameter,
+        lock_blades: req.goal.lock_blades,
+        lock_rpm: req.goal.lock_rpm,
+        min_diameter_in: std.f64.clamp(req.goal.min_diameter_in, 2.0, 16.0),
+        max_diameter_in: std.f64.clamp(std.f64.max(req.goal.max_diameter_in, req.goal.min_diameter_in), 2.0, 16.0),
+        min_thrust_g: std.f64.clamp(req.goal.min_thrust_g, 0.0, 15000.0),
+        max_tip_mach: std.f64.clamp(req.goal.max_tip_mach, 0.35, 0.92),
+        min_safety_factor: std.f64.clamp(req.goal.min_safety_factor, 1.0, 10.0),
+    }
+
+    let ctx = make_context(base, goal)
+    let score_before = score_candidate(base, goal, ctx)
+    let evals: u64 = 1
+
+    let best_p = base
+    let best_s = score_before
+
+    // Candidate blade counts: locked -> just base.blades; unlocked -> try 2, 3, 4, 5
+    let b_min: u64 = if goal.lock_blades { base.blades } else { 2 }
+    let b_max: u64 = if goal.lock_blades { base.blades } else { 5 }
+
+    for b in b_min..=b_max {
+        // Seed 1: current design with blade count b
+        let seed_cur = base
+        seed_cur.blades = b
+
+        // Seed 2: physics-informed prior tailored to the dominant goal weights
+        let seed_prior = base
+        seed_prior.blades = b
+        seed_prior.sweep_deg = std.f64.clamp(6.0 + 18.0 * ctx.w_q + 6.0 * ctx.w_s, -4.0, 26.0)
+        seed_prior.tip_chord_ratio = std.f64.clamp(0.54 - 0.22 * ctx.w_q - 0.12 * ctx.w_e + 0.26 * ctx.w_l, 0.30, 0.92)
+        seed_prior.washout_deg = std.f64.clamp(2.5 + 4.5 * ctx.w_q + 3.0 * ctx.w_e - 2.0 * ctx.w_s, -2.0, 8.5)
+        seed_prior.pitch_in = std.f64.clamp(
+            base.diameter_in * (0.68 + 0.36 * ctx.w_s + 0.14 * ctx.w_l - 0.22 * ctx.w_e - 0.14 * ctx.w_q),
+            1.6,
+            8.8,
+        )
+        seed_prior.chord_scale = std.f64.clamp(
+            (1.0 + 0.32 * ctx.w_l - 0.22 * ctx.w_e - 0.10 * ctx.w_q) * (3.0 / b.to_f64()),
+            0.65,
+            1.45,
+        )
+        seed_prior.camber_pct = std.f64.clamp(3.2 + 1.5 * ctx.w_l + 0.8 * ctx.w_e - 1.2 * ctx.w_s, 1.5, 5.5)
+        if !goal.lock_rpm {
+            seed_prior.rpm = std.f64.clamp(base.rpm * (1.0 - 0.18 * ctx.w_q - 0.12 * ctx.w_e + 0.15 * ctx.w_l + 0.12 * ctx.w_s), 4500.0, 36000.0)
+        }
+        if !goal.lock_diameter {
+            seed_prior.diameter_in = std.f64.clamp(
+                base.diameter_in * (1.0 + 0.10 * ctx.w_e + 0.08 * ctx.w_l - 0.06 * ctx.w_s),
+                goal.min_diameter_in,
+                goal.max_diameter_in,
+            )
+        }
+
+        // Pick stronger seed to refine thoroughly
+        let s1 = score_candidate(seed_cur, goal, ctx)
+        let s2 = score_candidate(seed_prior, goal, ctx)
+        evals += 2
+        let winner = if s2 > s1 { seed_prior } else { seed_cur }
+        let (opt_b, sc_b) = refine_candidate(winner, goal, ctx, mut evals)
+        if sc_b > best_s {
+            best_p = opt_b
+            best_s = sc_b
+        }
+    }
+
+    let before_rep = analyze(base)
+    let after_rep = analyze(best_p)
+    let summary = build_summary(base, best_p, before_rep, after_rep, goal)
+
+    OptimizeReport {
+        optimized: best_p,
+        before: move before_rep,
+        after: move after_rep,
+        score_before: score_before,
+        score_after: best_s,
+        evaluations: evals,
+        summary: summary,
+    }
+}

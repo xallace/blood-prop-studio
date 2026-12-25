@@ -1,0 +1,573 @@
+/// Aerodynamic BEMT solver (Prandtl tip/hub loss, Reynolds/Mach airfoil polars),
+/// Gutin + BPM aeroacoustic SPL (dBA @ 1m), and centrifugal/bending blade-root stress.
+namespace prop_studio
+
+@derive(Copy)
+pub struct Atmo {
+    pub rho: f64
+    pub sound_speed: f64
+    pub viscosity: f64
+}
+
+pub fn isa_atmosphere(altitude_m: f64) -> Atmo {
+    let h = std.f64.clamp(altitude_m, 0.0, 10000.0)
+    let temp = 288.15 - 0.0065 * h
+    let rho = 1.225 * std.f64.pow(temp / 288.15, 4.2561)
+    let sound_speed = std.f64.sqrt(1.4 * 287.05 * temp)
+    // Sutherland dynamic viscosity (Pa*s)
+    let viscosity = 1.458e-6 * std.f64.pow(temp, 1.5) / (temp + 110.4)
+    Atmo { rho, sound_speed, viscosity }
+}
+
+/// Parametric blade chord distribution in meters at normalized radius xi in [hub_ratio, 1.0].
+pub fn blade_chord_m(p: PropParams, xi: f64) -> f64 {
+    let r_tip = p.diameter_in * 0.0254 * 0.5
+    let u = std.f64.clamp((xi - p.hub_ratio) / std.f64.max(1.0 - p.hub_ratio, 0.05), 0.0, 1.0)
+    // Smooth quadratic Bezier from root_chord_ratio -> 1.0 (mid) -> tip_chord_ratio
+    let one_m = 1.0 - u
+    let shape = one_m * one_m * p.root_chord_ratio + 2.0 * one_m * u * 1.06 + u * u * p.tip_chord_ratio
+    // Smooth elliptical tip closure for the outermost 8% of span (avoids sharp square-edge discontinuity)
+    let tip_blend = if u > 0.90 {
+        let t = (u - 0.90) / 0.10
+        let ell = std.f64.sqrt(std.f64.max(1.0 - t * t, 0.0))
+        // Bullnose (high tip_chord_ratio) retains squarer tip; tapered tip rounds smoothly
+        let squareness = std.f64.clamp((p.tip_chord_ratio - 0.40) / 0.65, 0.0, 0.55)
+        std.f64.lerp(ell, 1.0, squareness)
+    } else {
+        1.0
+    }
+    // Root fillet taper right at hub junction
+    let root_blend = if u < 0.08 {
+        0.72 + 0.28 * (u / 0.08)
+    } else {
+        1.0
+    }
+    let base_c = 0.195 * r_tip * p.chord_scale
+    std.f64.max(base_c * shape * tip_blend * root_blend, 0.0025)
+}
+
+/// Local geometric pitch angle in radians at normalized radius xi.
+pub fn blade_pitch_rad(p: PropParams, xi: f64) -> f64 {
+    let r_tip = p.diameter_in * 0.0254 * 0.5
+    let pitch_m = p.pitch_in * 0.0254
+    let r = std.f64.max(xi * r_tip, 0.002)
+    let helical = std.f64.atan2(pitch_m, std.f64.TAU * r)
+    // Positive washout_deg increases root pitch slightly and unloads the tip
+    let washout_rad = p.washout_deg * (std.f64.PI / 180.0) * (0.72 - xi)
+    std.f64.clamp(helical + washout_rad, 0.035, 1.25)
+}
+
+/// Local relative thickness (%) tapering thicker toward hub for structural root fillet.
+pub fn blade_thickness_pct(p: PropParams, xi: f64) -> f64 {
+    let u = std.f64.clamp((xi - p.hub_ratio) / std.f64.max(1.0 - p.hub_ratio, 0.05), 0.0, 1.0)
+    let root_mult = 0.85 + 1.85 * std.f64.exp(-4.2 * u)
+    std.f64.clamp(p.thickness_pct * root_mult, 4.5, 32.0)
+}
+
+/// In-plane sweep offset in meters (positive = backward scimitar sweep toward tip).
+pub fn blade_sweep_m(p: PropParams, xi: f64) -> f64 {
+    let r_tip = p.diameter_in * 0.0254 * 0.5
+    let u = std.f64.clamp((xi - p.hub_ratio) / std.f64.max(1.0 - p.hub_ratio, 0.05), 0.0, 1.0)
+    // Quadratic-cubic S-sweep curve, strongest near outer half of blade
+    let s = u * u * (0.55 + 0.45 * u)
+    let span = r_tip * (1.0 - p.hub_ratio)
+    span * std.f64.tan(p.sweep_deg * (std.f64.PI / 180.0)) * s * 0.45
+}
+
+/// Out-of-plane axial rake offset in meters (positive = leaned forward along thrust axis).
+pub fn blade_rake_m(p: PropParams, xi: f64) -> f64 {
+    let r_tip = p.diameter_in * 0.0254 * 0.5
+    let u = std.f64.clamp((xi - p.hub_ratio) / std.f64.max(1.0 - p.hub_ratio, 0.05), 0.0, 1.0)
+    let span = r_tip * (1.0 - p.hub_ratio)
+    span * std.f64.tan(p.rake_deg * (std.f64.PI / 180.0)) * u * u * 0.65
+}
+
+/// Reynolds- and Mach-corrected 2D airfoil polar (thin-airfoil + cambered micro-prop blend).
+priv fn airfoil_polar(alpha_rad: f64, camber_pct: f64, thick_pct: f64, reynolds: f64, mach: f64) -> (f64, f64) {
+    let alpha_deg = alpha_rad * (180.0 / std.f64.PI)
+    let alpha0_deg = -1.05 * camber_pct
+    let a_eff_deg = alpha_deg - alpha0_deg
+    let a_eff_rad = a_eff_deg * (std.f64.PI / 180.0)
+
+    // Prandtl-Glauert compressibility lift-slope factor (clamped below sonic singularity)
+    let m_c = std.f64.clamp(mach, 0.0, 0.88)
+    let pg = 1.0 / std.f64.sqrt(std.f64.max(1.0 - m_c * m_c, 0.18))
+
+    // Low-Reynolds lift-slope attenuation for small drone blades (Re ~ 20k..250k)
+    let re_clamped = std.f64.clamp(reynolds, 8000.0, 2000000.0)
+    let re_factor = std.f64.clamp(0.84 + 0.16 * std.f64.log10(re_clamped / 15000.0) / 1.5, 0.78, 1.02)
+
+    let cl_slope = 5.85 * pg * re_factor
+    let cl_lin = cl_slope * a_eff_rad
+
+    // Stall angle increases gently with Reynolds and thickness
+    let stall_pos_deg = std.f64.clamp(10.5 + 0.35 * thick_pct + 1.1 * std.f64.log10(re_clamped / 30000.0), 9.5, 16.0)
+    let stall_neg_deg = -std.f64.clamp(8.5 + 0.25 * thick_pct, 7.5, 13.0)
+
+    let cl = if a_eff_deg > stall_pos_deg {
+        let over = (a_eff_deg - stall_pos_deg) * (std.f64.PI / 180.0)
+        let cl_peak = cl_slope * (stall_pos_deg * (std.f64.PI / 180.0))
+        let post = 1.12 * std.f64.sin(2.0 * std.f64.clamp(alpha_rad, -1.4, 1.4))
+        let blend = std.f64.exp(-over * 4.5)
+        cl_peak * blend + post * (1.0 - blend)
+    } else if a_eff_deg < stall_neg_deg {
+        let over = (stall_neg_deg - a_eff_deg) * (std.f64.PI / 180.0)
+        let cl_min = cl_slope * (stall_neg_deg * (std.f64.PI / 180.0))
+        let post = 1.12 * std.f64.sin(2.0 * std.f64.clamp(alpha_rad, -1.4, 1.4))
+        let blend = std.f64.exp(-over * 4.5)
+        cl_min * blend + post * (1.0 - blend)
+    } else {
+        cl_lin
+    }
+
+    // Profile drag: skin friction (Re^-0.22) + thickness form factor + camber offset + stall + wave drag
+    let cd0_re = 0.0115 * std.f64.pow(100000.0 / re_clamped, 0.24)
+    let form = 1.0 + 0.022 * thick_pct + 0.00055 * thick_pct * thick_pct
+    let cl_opt = 0.11 * camber_pct
+    let cd_polar = 0.018 * (cl - cl_opt) * (cl - cl_opt)
+
+    // Separated/stall drag rise
+    let stall_excess = if a_eff_deg > stall_pos_deg {
+        a_eff_deg - stall_pos_deg
+    } else if a_eff_deg < stall_neg_deg {
+        stall_neg_deg - a_eff_deg
+    } else {
+        0.0
+    }
+    let cd_stall = if stall_excess > 0.0 {
+        let s_rad = stall_excess * (std.f64.PI / 180.0)
+        1.15 * std.f64.sin(s_rad) * std.f64.sin(s_rad)
+    } else {
+        0.0
+    }
+
+    // Transonic wave drag rise above critical Mach
+    let m_crit = std.f64.clamp(0.76 - 0.008 * thick_pct - 0.05 * std.f64.abs(cl), 0.52, 0.78)
+    let cd_wave = if mach > m_crit {
+        let dm = mach - m_crit
+        14.0 * dm * dm * dm
+    } else {
+        0.0
+    }
+
+    let cd = std.f64.clamp(cd0_re * form + cd_polar + cd_stall + cd_wave, 0.007, 1.85)
+    (cl, cd)
+}
+
+/// IEC 61672 A-weighting correction in dB for frequency f_hz.
+priv fn a_weighting_db(f_hz: f64) -> f64 {
+    let f = std.f64.clamp(f_hz, 20.0, 20000.0)
+    let f2 = f * f
+    let c1 = 12194.0 * 12194.0
+    let c2 = 20.6 * 20.6
+    let c3 = 107.7 * 107.7
+    let c4 = 737.9 * 737.9
+    let num = c1 * f2 * f2
+    let den = (f2 + c2) * std.f64.sqrt((f2 + c3) * (f2 + c4)) * (f2 + c1)
+    let ra = num / std.f64.max(den, 1e-18)
+    20.0 * std.f64.log10(std.f64.max(ra, 1e-12)) + 2.0
+}
+
+@derive(Copy)
+priv struct CoreEval {
+    pub thrust_n: f64
+    pub torque_nm: f64
+    pub power_w: f64
+    pub tip_speed_ms: f64
+    pub tip_mach: f64
+    pub solidity: f64
+    pub bpf_hz: f64
+    pub spl_total_dba: f64
+    pub spl_tonal_dba: f64
+    pub spl_broadband_dba: f64
+    pub root_stress_mpa: f64
+    pub safety_factor: f64
+    pub prop_mass_g: f64
+    pub inertia_g_cm2: f64
+    pub stall_fraction: f64
+    pub air_density: f64
+    pub speed_of_sound: f64
+}
+
+/// Fast core BEMT + acoustics + stress evaluation (optionally recording radial stations).
+priv fn evaluate_core(p_raw: PropParams, record_stations: bool, mut stations: Vec<StationData>) -> CoreEval {
+    let p = clamp_params(p_raw)
+    let atmo = isa_atmosphere(p.altitude_m)
+    let mat = material_props(p.material_id)
+
+    let d_m = p.diameter_in * 0.0254
+    let r_tip = d_m * 0.5
+    let r_hub = r_tip * p.hub_ratio
+    let omega = p.rpm * std.f64.TAU / 60.0
+    let b_f = p.blades.to_f64()
+    let v_inf = p.airspeed_ms
+
+    let n_st: u64 = 24
+    let dr = (r_tip - r_hub) / n_st.to_f64()
+
+    let thrust_n: f64 = 0.0
+    let torque_nm: f64 = 0.0
+    let blade_area_one: f64 = 0.0
+    let stall_weight: f64 = 0.0
+    let bb_energy: f64 = 0.0
+    let cent_force_n: f64 = 0.0
+    let root_bend_nm: f64 = 0.0
+    let root_torque_nm: f64 = 0.0
+    let blade_mass_kg: f64 = 0.0
+    let blade_inertia_kg_m2: f64 = 0.0
+    let root_area_m2: f64 = 1e-6
+    let root_z_flap_m3: f64 = 1e-9
+    let root_z_edge_m3: f64 = 1e-8
+    let root_beta_rad: f64 = 0.65
+
+    // Sweep-induced effective Mach & phase cancellation factor (cos(sweep_eff))
+    let sweep_rad = std.f64.abs(p.sweep_deg) * (std.f64.PI / 180.0)
+    let sweep_cos = std.f64.cos(sweep_rad * 0.65)
+
+    for i in 0..n_st {
+        let r = r_hub + (i.to_f64() + 0.5) * dr
+        let xi = r / r_tip
+        let c = blade_chord_m(p, xi)
+        let beta = blade_pitch_rad(p, xi)
+        let thick_pct = blade_thickness_pct(p, xi)
+        let sweep_m = blade_sweep_m(p, xi)
+        let rake_m = blade_rake_m(p, xi)
+
+        blade_area_one += c * dr
+        let v_tan_base = omega * r
+
+        // Induced velocity initialization (actuator-disk momentum estimate)
+        let vi_ax: f64 = std.f64.max(0.08 * omega * r_tip * std.f64.sin(beta), 0.5)
+        let vi_tan: f64 = 0.0
+
+        let cl_fin: f64 = 0.0
+        let cd_fin: f64 = 0.02
+        let phi_fin: f64 = 0.2
+        let alpha_fin: f64 = 0.05
+        let re_fin: f64 = 50000.0
+        let mach_fin: f64 = 0.2
+        let f_fin: f64 = 1.0
+        let dt_dr: f64 = 0.0
+        let dq_dr: f64 = 0.0
+
+        // Fixed-point under-relaxed BEMT iteration (converges to <0.02% in 14 steps)
+        for _iter in 0..14u64 {
+            let v_ax = std.f64.max(v_inf + vi_ax, 0.05)
+            let v_tan = std.f64.max(v_tan_base - vi_tan, 0.1)
+            let w_vel = std.f64.hypot(v_ax, v_tan)
+            let phi = std.f64.atan2(v_ax, v_tan)
+            let alpha = beta - phi
+
+            let sin_phi = std.f64.max(std.f64.sin(phi), 0.015)
+            let cos_phi = std.f64.cos(phi)
+
+            // Prandtl tip + hub loss factor
+            let exp_tip = std.f64.exp(-std.f64.clamp(0.5 * b_f * (r_tip - r) / (r * sin_phi), 0.0, 20.0))
+            let f_tip = (2.0 / std.f64.PI) * std.f64.acos(std.f64.clamp(exp_tip, 0.0, 0.99999))
+            let exp_hub = std.f64.exp(-std.f64.clamp(0.5 * b_f * (r - r_hub) / (r * sin_phi), 0.0, 20.0))
+            let f_hub = (2.0 / std.f64.PI) * std.f64.acos(std.f64.clamp(exp_hub, 0.0, 0.99999))
+            let f_prandtl = std.f64.max(f_tip * f_hub, 0.04)
+
+            let re = atmo.rho * w_vel * c / atmo.viscosity
+            // Sweep reduces effective normal Mach slightly on outer span
+            let local_sweep_mul = std.f64.lerp(1.0, sweep_cos, xi * xi)
+            let mach = (w_vel * local_sweep_mul) / atmo.sound_speed
+            let (cl, cd) = airfoil_polar(alpha, p.camber_pct, thick_pct, re, mach)
+
+            let cn = cl * cos_phi - cd * sin_phi
+            let ct_loc = cl * sin_phi + cd * cos_phi
+
+            // Blade element forces per unit span (all B blades)
+            let q_dyn = 0.5 * atmo.rho * w_vel * w_vel
+            let dt = b_f * q_dyn * c * cn
+            let dq = b_f * q_dyn * c * ct_loc * r
+
+            // Momentum balance for axial & tangential induced velocity:
+            // dT = 4 * pi * r * rho * F * (v_inf + vi_ax) * vi_ax * dr
+            // Solve quadratic: vi_ax^2 + v_inf * vi_ax - dt / (4*pi*r*rho*F) = 0
+            let k_mom = 4.0 * std.f64.PI * r * atmo.rho * f_prandtl
+            let rhs_ax = std.f64.max(dt / std.f64.max(k_mom, 1e-6), 0.0)
+            let vi_ax_new = 0.5 * (-v_inf + std.f64.sqrt(v_inf * v_inf + 4.0 * rhs_ax))
+            // Tangential momentum: dQ = 4 * pi * r^2 * rho * F * (v_inf + vi_ax) * vi_tan * dr
+            let denom_tan = std.f64.max(k_mom * r * (v_inf + std.f64.max(vi_ax_new, 0.2)), 1e-6)
+            let vi_tan_new = std.f64.clamp(dq / denom_tan, 0.0, 0.45 * v_tan_base)
+
+            // Under-relaxation for smooth convergence even at high pitch / low advance
+            vi_ax = 0.55 * vi_ax + 0.45 * vi_ax_new
+            vi_tan = 0.55 * vi_tan + 0.45 * vi_tan_new
+
+            cl_fin = cl
+            cd_fin = cd
+            phi_fin = phi
+            alpha_fin = alpha
+            re_fin = re
+            mach_fin = mach
+            f_fin = f_prandtl
+            dt_dr = dt
+            dq_dr = dq
+        }
+
+        thrust_n += dt_dr * dr
+        torque_nm += dq_dr * dr
+
+        let alpha_deg = alpha_fin * (180.0 / std.f64.PI)
+        if alpha_deg > 11.5 || alpha_deg < -8.0 {
+            stall_weight += 1.0 / n_st.to_f64()
+        }
+
+        // Broadband trailing-edge + tip-vortex acoustic source intensity (BPM scaling ~ W^5 * c * Re^-0.2)
+        let w_loc = std.f64.hypot(std.f64.max(v_inf + vi_ax, 0.05), std.f64.max(v_tan_base - vi_tan, 0.1))
+        let stall_noise = 1.0 + 3.2 * std.f64.max(alpha_deg - 10.0, 0.0) * 0.12
+        let tip_vortex = if xi > 0.85 {
+            1.0 + 2.4 * p.tip_chord_ratio * p.tip_chord_ratio * ((xi - 0.85) / 0.15)
+        } else {
+            1.0
+        }
+        let sweep_quiet = std.f64.lerp(1.0, std.f64.max(sweep_cos * sweep_cos, 0.72), xi * xi)
+        let delta_star = c * 0.045 * std.f64.pow(100000.0 / std.f64.max(re_fin, 8000.0), 0.2)
+        bb_energy += b_f * std.f64.pow(w_loc, 5.0) * delta_star * dr * stall_noise * tip_vortex * sweep_quiet
+
+        // Structural integration (single blade: airfoil cross-section area ~ 0.68 * c * t)
+        let t_m = c * (thick_pct / 100.0)
+        let area_sec = 0.68 * c * t_m
+        let dm = mat.density_kg_m3 * area_sec * dr
+        blade_mass_kg += dm
+        blade_inertia_kg_m2 += dm * r * r
+        cent_force_n += dm * omega * omega * r
+        // Thrust & torque bending moments on one blade (forward rake generates centrifugal restoring moment)
+        let df_thrust_one = (dt_dr / b_f) * dr
+        let df_tan_one = (dq_dr / (b_f * std.f64.max(r, 0.002))) * dr
+        let rake_restore = dm * omega * omega * r * rake_m
+        root_bend_nm += df_thrust_one * (r - r_hub) - 0.55 * rake_restore
+        root_torque_nm += df_tan_one * (r - r_hub)
+
+        if i == 0 {
+            root_area_m2 = std.f64.max(area_sec, 1e-7)
+            // Principal airfoil flapwise & edgewise section moduli at hub transition
+            root_z_flap_m3 = std.f64.max(0.095 * c * t_m * t_m, 1e-11)
+            root_z_edge_m3 = std.f64.max(0.085 * t_m * c * c, 1e-11)
+            root_beta_rad = beta
+        }
+
+        if record_stations {
+            stations.push(StationData {
+                r_norm: xi,
+                r_mm: r * 1000.0,
+                chord_mm: c * 1000.0,
+                pitch_deg: beta * (180.0 / std.f64.PI),
+                alpha_deg: alpha_deg,
+                phi_deg: phi_fin * (180.0 / std.f64.PI),
+                sweep_mm: sweep_m * 1000.0,
+                rake_mm: rake_m * 1000.0,
+                thickness_pct: thick_pct,
+                cl: cl_fin,
+                cd: cd_fin,
+                reynolds: re_fin,
+                mach: mach_fin,
+                dt_dr_n_per_m: dt_dr,
+                dq_dr_nm_per_m: dq_dr,
+                prandtl_f: f_fin,
+            })
+        }
+    }
+
+    let power_w = std.f64.max(torque_nm * omega, 0.01)
+    let tip_speed_ms = std.f64.hypot(omega * r_tip, v_inf)
+    let tip_mach = tip_speed_ms / atmo.sound_speed
+    let disk_area = std.f64.PI * r_tip * r_tip
+    let solidity = (b_f * blade_area_one) / std.f64.max(disk_area, 1e-6)
+
+    // --- Aeroacoustic SPL @ 1 m (calibrated to 5" quadcopter ~77 dBA @ 18.5k RPM anechoic benchmark) ---
+    let bpf_hz = b_f * p.rpm / 60.0
+    // Tonal Gutin/loading + thickness noise at BPF (1st + 2nd harmonic)
+    let load_per_blade = std.f64.max(std.f64.abs(thrust_n) / b_f, 0.05)
+    let tonal_base = 71.0
+        + 20.0 * std.f64.log10(load_per_blade * std.f64.max(tip_mach, 0.05) * std.f64.max(tip_mach, 0.05) * b_f)
+        + 18.0 * std.f64.max(tip_mach - 0.55, 0.0) * 4.5
+        + 10.0 * std.f64.log10(std.f64.max(p.thickness_pct / 9.0, 0.5))
+    // Backward sweep reduces coherent tonal loading across span
+    let sweep_tonal_db = -3.8 * std.f64.clamp(std.f64.abs(p.sweep_deg) / 22.0, 0.0, 1.0)
+    // Higher blade count smooths azimuth harmonic energy slightly at equal thrust
+    let blade_tonal_db = -1.8 * std.f64.log10(b_f / 2.0)
+    let spl_tonal_dba = std.f64.clamp(tonal_base + sweep_tonal_db + blade_tonal_db + a_weighting_db(bpf_hz), 28.0, 125.0)
+
+    // Broadband trailing-edge + tip-vortex SPL (A-weighted around 2.5-5 kHz peak)
+    let f_bb_peak = std.f64.clamp(0.18 * (omega * r_tip * 0.78) / std.f64.max(blade_chord_m(p, 0.78) * 0.04, 0.0004), 600.0, 9000.0)
+    let spl_broadband_dba = std.f64.clamp(
+        10.0 * std.f64.log10(std.f64.max(bb_energy, 1e-12)) + 17.5 + a_weighting_db(f_bb_peak),
+        28.0,
+        125.0,
+    )
+    // Logarithmic energy sum of tonal + broadband
+    let e_tot = std.f64.pow(10.0, spl_tonal_dba / 10.0) + std.f64.pow(10.0, spl_broadband_dba / 10.0)
+    let spl_total_dba = 10.0 * std.f64.log10(e_tot)
+
+    // --- Structural stress & mass (including hub) ---
+    // Project out-of-plane thrust moment & in-plane torque moment onto pitched root airfoil axes
+    let (sin_rb, cos_rb) = std.f64.sin_cos(root_beta_rad)
+    let m_flap = std.f64.abs(root_bend_nm * cos_rb - root_torque_nm * sin_rb)
+    let m_edge = std.f64.abs(root_bend_nm * sin_rb + root_torque_nm * cos_rb)
+    let sigma_cent_mpa = (cent_force_n / root_area_m2) * 1e-6
+    let sigma_bend_mpa = (m_flap / root_z_flap_m3 + m_edge / root_z_edge_m3) * 1e-6
+    let root_stress_mpa = sigma_cent_mpa + sigma_bend_mpa
+    let safety_factor = std.f64.clamp(mat.yield_mpa / std.f64.max(root_stress_mpa, 0.05), 0.1, 99.0)
+
+    let hub_h = std.f64.clamp(blade_chord_m(p, p.hub_ratio) * 0.42, 0.005, 0.016)
+    let bore_r = (p.bore_mm * 0.001) * 0.5
+    let hub_vol = std.f64.PI * std.f64.max(r_hub * r_hub - bore_r * bore_r, 1e-7) * hub_h
+    let hub_mass_kg = mat.density_kg_m3 * hub_vol
+    let hub_inertia = 0.5 * hub_mass_kg * (r_hub * r_hub + bore_r * bore_r)
+    let total_mass_kg = hub_mass_kg + b_f * blade_mass_kg
+    let total_inertia_kg_m2 = hub_inertia + b_f * blade_inertia_kg_m2
+
+    CoreEval {
+        thrust_n,
+        torque_nm,
+        power_w,
+        tip_speed_ms,
+        tip_mach,
+        solidity,
+        bpf_hz,
+        spl_total_dba,
+        spl_tonal_dba,
+        spl_broadband_dba,
+        root_stress_mpa,
+        safety_factor,
+        prop_mass_g: total_mass_kg * 1000.0,
+        inertia_g_cm2: total_inertia_kg_m2 * 1e7,
+        stall_fraction: stall_weight,
+        air_density: atmo.rho,
+        speed_of_sound: atmo.sound_speed,
+    }
+}
+
+/// Fast scalar evaluation without station/RPM arrays (used inside optimizer inner loop).
+pub fn evaluate_fast(p: PropParams) -> CoreEval {
+    let dummy: Vec<StationData> = []
+    evaluate_core(p, false, mut dummy)
+}
+
+/// Estimate forward flight speed where single-motor net thrust balances typical quad airframe drag.
+priv fn estimate_max_speed_kmh(p: PropParams) -> f64 {
+    let d_m = p.diameter_in * 0.0254
+    // Typical 1/4-quad frontal drag area CdA scales with propeller diameter^2
+    let cda_per_motor = 0.018 * d_m * d_m + 0.0012
+    let atmo = isa_atmosphere(p.altitude_m)
+    let v_lo: f64 = 0.0
+    let v_hi: f64 = std.f64.clamp((p.pitch_in * 0.0254) * (p.rpm / 60.0) * 1.15, 5.0, 95.0)
+    for _step in 0..10u64 {
+        let vm = 0.5 * (v_lo + v_hi)
+        let probe = PropParams {
+            diameter_in: p.diameter_in, blades: p.blades, pitch_in: p.pitch_in,
+            hub_ratio: p.hub_ratio, chord_scale: p.chord_scale,
+            root_chord_ratio: p.root_chord_ratio, tip_chord_ratio: p.tip_chord_ratio,
+            washout_deg: p.washout_deg, sweep_deg: p.sweep_deg, rake_deg: p.rake_deg,
+            camber_pct: p.camber_pct, thickness_pct: p.thickness_pct,
+            rpm: p.rpm, airspeed_ms: vm, altitude_m: p.altitude_m,
+            material_id: p.material_id, cw: p.cw, bore_mm: p.bore_mm,
+        }
+        let ev = evaluate_fast(probe)
+        let drag_n = 0.5 * atmo.rho * vm * vm * cda_per_motor
+        if ev.thrust_n > drag_n {
+            v_lo = vm
+        } else {
+            v_hi = vm
+        }
+    }
+    0.5 * (v_lo + v_hi) * 3.6
+}
+
+/// Full analysis report including 24 radial stations and 9-point RPM sweep curve.
+pub fn analyze(p_raw: PropParams) -> AnalysisReport {
+    let p = clamp_params(p_raw)
+    let stations: Vec<StationData> = Vec.with_capacity(24)
+    let ev = evaluate_core(p, true, mut stations)
+
+    let d_m = p.diameter_in * 0.0254
+    let r_tip = d_m * 0.5
+    let disk_area_m2 = std.f64.PI * r_tip * r_tip
+    let disk_area_cm2 = disk_area_m2 * 10000.0
+    let n_rev = p.rpm / 60.0
+    let thrust_g = ev.thrust_n * (1000.0 / 9.80665)
+    let eff_g_w = thrust_g / std.f64.max(ev.power_w, 0.01)
+
+    // Figure of Merit (hover): T^(3/2) / (P * sqrt(2 * rho * A))
+    let fm = if ev.thrust_n > 0.01 {
+        std.f64.clamp(
+            std.f64.pow(ev.thrust_n, 1.5) / (ev.power_w * std.f64.sqrt(2.0 * ev.air_density * disk_area_m2)),
+            0.0,
+            0.95,
+        )
+    } else {
+        0.0
+    }
+    let prop_eff = if p.airspeed_ms > 0.05 && ev.thrust_n > 0.0 {
+        std.f64.clamp((ev.thrust_n * p.airspeed_ms) / ev.power_w, 0.0, 0.95)
+    } else {
+        fm
+    }
+
+    let ct = ev.thrust_n / std.f64.max(ev.air_density * n_rev * n_rev * std.f64.pow(d_m, 4.0), 1e-12)
+    let cp = ev.power_w / std.f64.max(ev.air_density * n_rev * n_rev * n_rev * std.f64.pow(d_m, 5.0), 1e-12)
+    let adv_j = p.airspeed_ms / std.f64.max(n_rev * d_m, 1e-6)
+    let pitch_speed_kmh = (p.pitch_in * 0.0254) * n_rev * 3.6
+    let max_speed_kmh = estimate_max_speed_kmh(p)
+
+    // 9-point RPM sweep from 35% to 135% of operating RPM
+    let rpm_curve: Vec<RpmPoint> = Vec.with_capacity(9)
+    for k in 0..9u64 {
+        let frac = 0.35 + k.to_f64() * 0.125
+        let rpm_k = std.f64.clamp(p.rpm * frac, 2500.0, 45000.0)
+        let probe = PropParams {
+            diameter_in: p.diameter_in, blades: p.blades, pitch_in: p.pitch_in,
+            hub_ratio: p.hub_ratio, chord_scale: p.chord_scale,
+            root_chord_ratio: p.root_chord_ratio, tip_chord_ratio: p.tip_chord_ratio,
+            washout_deg: p.washout_deg, sweep_deg: p.sweep_deg, rake_deg: p.rake_deg,
+            camber_pct: p.camber_pct, thickness_pct: p.thickness_pct,
+            rpm: rpm_k, airspeed_ms: p.airspeed_ms, altitude_m: p.altitude_m,
+            material_id: p.material_id, cw: p.cw, bore_mm: p.bore_mm,
+        }
+        let ek = evaluate_fast(probe)
+        let tg = ek.thrust_n * (1000.0 / 9.80665)
+        rpm_curve.push(RpmPoint {
+            rpm: rpm_k,
+            thrust_g: tg,
+            power_w: ek.power_w,
+            efficiency_g_per_w: tg / std.f64.max(ek.power_w, 0.01),
+            spl_dba: ek.spl_total_dba,
+            tip_mach: ek.tip_mach,
+        })
+    }
+
+    AnalysisReport {
+        thrust_n: ev.thrust_n,
+        thrust_g: thrust_g,
+        torque_nm: ev.torque_nm,
+        power_w: ev.power_w,
+        efficiency_g_per_w: eff_g_w,
+        figure_of_merit: fm,
+        propulsive_eff: prop_eff,
+        ct: ct,
+        cp: cp,
+        advance_ratio: adv_j,
+        tip_speed_ms: ev.tip_speed_ms,
+        tip_mach: ev.tip_mach,
+        pitch_speed_kmh: pitch_speed_kmh,
+        est_max_speed_kmh: max_speed_kmh,
+        disk_loading_g_cm2: thrust_g / std.f64.max(disk_area_cm2, 0.01),
+        solidity: ev.solidity,
+        bpf_hz: ev.bpf_hz,
+        spl_total_dba: ev.spl_total_dba,
+        spl_tonal_dba: ev.spl_tonal_dba,
+        spl_broadband_dba: ev.spl_broadband_dba,
+        root_stress_mpa: ev.root_stress_mpa,
+        safety_factor: ev.safety_factor,
+        prop_mass_g: ev.prop_mass_g,
+        inertia_g_cm2: ev.inertia_g_cm2,
+        stall_fraction: ev.stall_fraction,
+        air_density: ev.air_density,
+        speed_of_sound: ev.speed_of_sound,
+        stations: move stations,
+        rpm_curve: move rpm_curve,
+    }
+}

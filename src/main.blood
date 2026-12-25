@@ -1,0 +1,48 @@
+/// Native CLI entry point for Blood Prop Studio (same physics & optimizer as the WASM PWA).
+namespace prop_studio
+
+priv fn format_row(label: str, rep: AnalysisReport, p: PropParams) -> str {
+    let tg = rep.thrust_g.round().to_i64()
+    let pw = rep.power_w.round().to_i64()
+    let ef = (rep.efficiency_g_per_w * 10.0).round().to_i64()
+    let sp = (rep.spl_total_dba * 10.0).round().to_i64()
+    let vm = rep.est_max_speed_kmh.round().to_i64()
+    let sf = (rep.safety_factor * 10.0).round().to_i64()
+    let pi = (p.pitch_in * 10.0).round().to_i64()
+    let di = (p.diameter_in * 10.0).round().to_i64()
+    "${label}: ${di / 10}.${di % 10}x${pi / 10}.${pi % 10} ${p.blades}B | ${tg} g | ${pw} W | ${ef / 10}.${ef % 10} g/W | ${sp / 10}.${sp % 10} dBA | ${vm} km/h | SF ${sf / 10}.${sf % 10}\n"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let base = default_params()
+    let base_rep = analyze(base)
+    std.sys.Stdio.write_out("Blood Prop Studio v0.0.23 — BEMT + Aeroacoustic + Goal Optimizer\n")?
+    std.sys.Stdio.write_out(format_row("Baseline 5.1\"", base_rep, base))?
+
+    let quiet_goal = GoalSpec {
+        w_quiet: 1.0, w_lift: 0.1, w_speed: 0.0, w_efficiency: 0.35,
+        lock_diameter: true, lock_blades: false, lock_rpm: false,
+        min_diameter_in: 5.0, max_diameter_in: 5.2,
+        min_thrust_g: 550.0, max_tip_mach: 0.72, min_safety_factor: 2.0,
+    }
+    let quiet_opt = optimize(OptimizeRequest { params: base, goal: quiet_goal })
+    std.sys.Stdio.write_out(format_row("Quiet        ", quiet_opt.after, quiet_opt.optimized))?
+
+    let speed_goal = GoalSpec {
+        w_quiet: 0.0, w_lift: 0.2, w_speed: 1.0, w_efficiency: 0.1,
+        lock_diameter: true, lock_blades: true, lock_rpm: false,
+        min_diameter_in: 5.0, max_diameter_in: 5.2,
+        min_thrust_g: 600.0, max_tip_mach: 0.80, min_safety_factor: 1.8,
+    }
+    let speed_opt = optimize(OptimizeRequest { params: base, goal: speed_goal })
+    std.sys.Stdio.write_out(format_row("Top Speed    ", speed_opt.after, speed_opt.optimized))?
+
+    let lift_goal = GoalSpec {
+        w_quiet: 0.0, w_lift: 1.0, w_speed: 0.0, w_efficiency: 0.2,
+        lock_diameter: true, lock_blades: false, lock_rpm: true,
+        min_diameter_in: 5.0, max_diameter_in: 5.2,
+        min_thrust_g: 600.0, max_tip_mach: 0.82, min_safety_factor: 1.8,
+    }
+    let lift_opt = optimize(OptimizeRequest { params: base, goal: lift_goal })
+    std.sys.Stdio.write_out(format_row("Max Lift     ", lift_opt.after, lift_opt.optimized))?
+}
